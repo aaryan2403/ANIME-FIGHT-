@@ -30,6 +30,7 @@ env = setup.Env(root=work, cache=work, persistent=False, comfy_dir=comfy_dir, co
                 models=WanModels(),
                 weights={"esrgan": f"{S}/weights/realesr-animevideov3.pth", "rife": f"{S}/weights/rife47.pth",
                          "rife_arch": f"{S}/ComfyUI-Frame-Interpolation/vfi_models/rife/rife_arch.py"})
+env.assembler = os.environ.get("AFS_TEST_ASSEMBLER", "remotion")
 os.makedirs(env.outputs, exist_ok=True)
 os.makedirs(env.projects, exist_ok=True)
 desc = ('Kaito and Rena duel in a ruined temple courtyard at dusk. Kaito fights with fast open-palm strikes and '
@@ -37,14 +38,16 @@ desc = ('Kaito and Rena duel in a ruined temple courtyard at dusk. Kaito fights 
 log = lambda m: print(m, flush=True)  # noqa: E731
 
 # 1) crash after 2 shots, 2) resume
-job = Job(env, [ref1, ref2], desc, seconds, log=log, client=ComfyClient(url, comfy_dir), use_llm=use_llm)
+job = Job(env, [ref1, ref2], desc, seconds, log=log, client=ComfyClient(url, comfy_dir), use_llm=use_llm,
+          restart_comfy=lambda lowvram=False: ComfyClient(url, comfy_dir))
 job.prepare_characters()
 job.make_storyboard()
 for i in range(2):
     job.make_shot(i)
 print("\n--- simulated runtime crash after 2 shots; new Job object with the same inputs ---\n", flush=True)
 t0 = time.time()
-job2 = Job(env, [ref1, ref2], desc, seconds, log=log, client=ComfyClient(url, comfy_dir), use_llm=use_llm)
+job2 = Job(env, [ref1, ref2], desc, seconds, log=log, client=ComfyClient(url, comfy_dir), use_llm=use_llm,
+          restart_comfy=lambda lowvram=False: ComfyClient(url, comfy_dir))
 assert job2.id == job.id, "same inputs must map to the same project"
 res = job2.run()
 print("\nRESULT", json.dumps({k: v for k, v in res.items() if k != "sheet"}, indent=1))

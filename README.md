@@ -8,8 +8,8 @@ optional start and end images. Then press **Generate Video**.
 
 ## Run it
 
-1. Open `AnimeFightStudio_v4.ipynb` in Google Colab:
-   https://colab.research.google.com/github/aaryan2403/ANIME-FIGHT-/blob/main/AnimeFightStudio_v4.ipynb
+1. Open `AnimeFightStudio_v5.ipynb` in Google Colab:
+   https://colab.research.google.com/github/aaryan2403/ANIME-FIGHT-/blob/main/AnimeFightStudio_v5.ipynb
 2. `Runtime → Change runtime type → T4 GPU → Save`.
 3. `Runtime → Run all`, approve Google Drive access.
 4. In the interface that appears: upload references, write the description (spoken lines go in `"quotes"`), pick a
@@ -19,6 +19,23 @@ optional start and end images. Then press **Generate Video**.
 If the browser tab drops but the runtime is alive, reopen the interface: it re-attaches to the running job by itself.
 If Colab disconnects or resets the runtime: Run all again and press Generate with the same inputs. Finished
 segments, keyframes, captions and the storyboard are reused from Drive; work resumes at the first unfinished segment.
+
+## Self-repair (one launch)
+
+Before any GPU work, `afs/doctor.py` checks each component in a fresh Python process, repairs it, re-checks, and
+falls back where a working alternative exists. Results go to `My Drive/AnimeFightStudio/diagnostics/latest_report.txt`.
+
+| Check | Automatic repair | Fallback |
+|---|---|---|
+| GPU visible to PyTorch | — (only you can attach a GPU) | report names the exact menu steps |
+| Python packages import | reinstall; Colab's torch / torchvision / torchaudio / NumPy are never replaced (pip constraints) | onnxruntime-gpu → onnxruntime; rembg → background matte |
+| Tools (ffmpeg, git, Node.js) | apt / Node download | without Node: ffmpeg editor |
+| Local disk / Drive space | clear pip / download caches | report |
+| ComfyUI nodes (GGUF loaders, Wan nodes, start/end node) | re-fetch pinned commits, reinstall requirements | report |
+| Models | re-download any copy that fails size/content checks (good Drive copies are kept) | alternative sources |
+| Text-encoder tokenizer | sentencepiece 0.2.2; protobuf raised only for the same error | report |
+| Video editor | reinstall Remotion packages / browser | ffmpeg editor (cuts, crossfades, flash cuts, synced SFX) |
+| During generation | failed attempt → next seed; ComfyUI crash → restart; out-of-memory → low-VRAM mode, then 832×480 → 704×400 → 640×352 → 512×288 (saved, so resumed runs match) | whole job retried twice, resuming from saved shots |
 
 ## What happens after you press Generate
 
@@ -74,5 +91,5 @@ afs/            pipeline package (setup, comfy, storyboard, characters, qc, enha
 comfy_nodes/    AFSWanStartEndLatent ComfyUI node
 remotion/       AnimeCut composition (transitions, effects, audio)
 tests/          smoke test against real ComfyUI, mock ComfyUI, end-to-end pipeline test
-build_notebook.py → AnimeFightStudio_v4.ipynb
+build_notebook.py → AnimeFightStudio_v5.ipynb
 ```

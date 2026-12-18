@@ -13,9 +13,10 @@ import gradio as gr  # noqa: E402
 
 
 class Runner:
-    def __init__(self, wait_env, make_job):
+    def __init__(self, wait_env, make_job, recover=None):
         self.wait_env = wait_env      # () -> env, blocks until setup is finished (raises on setup failure)
         self.make_job = make_job      # (env, refs, description, seconds, start, end, log) -> Job
+        self.recover = recover        # (env, make, log, lines) -> (job, result): retries + resume + crash report
         self.lock = threading.Lock()
         self.thread = None
         self.lines: list[str] = []
@@ -48,10 +49,16 @@ class Runner:
         try:
             self.log("Waiting for setup (GPU check, installs, model downloads, preflight)…")
             env = self.wait_env()
-            job = self.make_job(env, refs, description, int(seconds), start_img, end_img, self.log)
-            self.job_dir = job.dir
-            self.log(f"Project {job.id} — progress is saved to {job.dir}")
-            self.result = job.run()
+
+            def make():
+                job = self.make_job(env, refs, description, int(seconds), start_img, end_img, self.log)
+                self.job_dir = job.dir
+                self.log(f"Project {job.id} — progress is saved to {job.dir}")
+                return job
+            if self.recover:
+                _, self.result = self.recover(env, make, self.log, lambda: self.lines)
+            else:
+                self.result = make().run()
             r = self.result
             if r["problems"]:
                 self.log("⚠ Final video check found problems: " + "; ".join(r["problems"]))

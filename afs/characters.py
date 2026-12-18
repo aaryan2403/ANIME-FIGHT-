@@ -29,15 +29,34 @@ def name_from_file(path: str, idx: int) -> str:
     return base.title()
 
 
+def matte_by_background(im: Image.Image, tol: float = 28.0) -> Image.Image:
+    """Fallback cut-out for references on a plain background: everything connected to the border that is close to
+    the median border colour becomes transparent."""
+    from scipy import ndimage
+    a = np.asarray(im.convert("RGB"), np.float32)
+    border = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
+    bg = np.median(border, axis=0)
+    close = np.linalg.norm(a - bg, axis=2) < tol
+    lab, _ = ndimage.label(close)
+    edge = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+    mask = ~np.isin(lab, edge[edge > 0])
+    mask = ndimage.binary_opening(mask, iterations=1)
+    alpha = ndimage.gaussian_filter(mask.astype(np.float32), 0.8) * 255
+    return Image.fromarray(np.dstack([a.astype(np.uint8), alpha.clip(0, 255).astype(np.uint8)]), "RGBA")
+
+
 def cutout(path: str, out_path: str, cache_dir: str | None = None) -> str:
     """RGBA cut-out cropped to the character's bounding box."""
     if cache_dir:
         os.environ.setdefault("U2NET_HOME", os.path.join(cache_dir, "rembg"))
-    from rembg import new_session, remove
-    if "s" not in _REMBG:
-        _REMBG["s"] = new_session("isnet-anime")
     im = Image.open(path).convert("RGB")
-    rgba = remove(im, session=_REMBG["s"])
+    try:
+        from rembg import new_session, remove
+        if "s" not in _REMBG:
+            _REMBG["s"] = new_session("isnet-anime")
+        rgba = remove(im, session=_REMBG["s"])
+    except Exception:  # noqa: BLE001  rembg/onnxruntime unavailable: matte against the background colour instead
+        rgba = matte_by_background(im)
     a = np.asarray(rgba)[..., 3]
     ys, xs = np.where(a > 40)
     if len(xs) < 100:  # segmentation failed: keep the full image

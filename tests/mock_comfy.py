@@ -7,6 +7,8 @@ It accepts the real API graphs built by afs.comfy.wan_graph and answers with syn
                                 end image when one is pinned
 It is a stand-in for Wan sampling ONLY; it does not produce anime animation.
 usage: python mock_comfy.py <port> <comfy_dir> [fail_first_n_video_calls]
+env MOCK_OOM_ABOVE=<pixels*frames>: video requests larger than this fail like a CUDA out-of-memory error
+env MOCK_ERROR_ONCE=1: the first video request fails with a generic execution error
 """
 import json
 import os
@@ -21,7 +23,23 @@ port, comfy = int(sys.argv[1]), sys.argv[2]
 fail_first = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 os.makedirs(os.path.join(comfy, "input"), exist_ok=True)
 os.makedirs(os.path.join(comfy, "output"), exist_ok=True)
-hist, counter = {}, {"video": 0, "all": 0}
+hist, counter = {}, {"video": 0, "all": 0, "errors": 0}
+OOM_ABOVE = int(os.environ.get("MOCK_OOM_ABOVE", "0"))
+ERROR_ONCE = os.environ.get("MOCK_ERROR_ONCE") == "1"
+
+
+def injected_error(g):
+    n8 = g.get("8", {})
+    if n8.get("class_type") != "AFSWanStartEndLatent" or "start_image" not in n8.get("inputs", {}):
+        return None
+    w, h, L = n8["inputs"]["width"], n8["inputs"]["height"], n8["inputs"]["length"]
+    if ERROR_ONCE and not counter.get("error_done"):
+        counter["error_done"] = 1
+        return ("RuntimeError", "simulated sampler failure")
+    if OOM_ABOVE and w * h * L > OOM_ABOVE:
+        counter["errors"] += 1
+        return ("torch.OutOfMemoryError", f"CUDA out of memory. Tried to allocate 2.31 GiB (request {w}x{h}x{L})")
+    return None
 
 
 def fit(im, w, h):
@@ -93,7 +111,13 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/free":
             return self._send({})
         pid = uuid.uuid4().hex
-        hist[pid] = {"status": {"status_str": "success"}, "outputs": {"11": {"images": render(body["prompt"])}}}
+        err = injected_error(body["prompt"])
+        if err:
+            hist[pid] = {"status": {"status_str": "error", "messages": [["execution_error", {
+                "node_id": "9", "node_type": "KSampler", "exception_type": err[0], "exception_message": err[1]}]]},
+                "outputs": {}}
+        else:
+            hist[pid] = {"status": {"status_str": "success"}, "outputs": {"11": {"images": render(body["prompt"])}}}
         self._send({"prompt_id": pid, "node_errors": {}})
 
 

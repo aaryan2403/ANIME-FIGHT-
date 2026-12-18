@@ -69,6 +69,9 @@ class Env:
     models: WanModels = field(default_factory=WanModels)
     weights: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
+    assembler: str = "remotion"            # or "ffmpeg" when the startup check falls back
+    features: dict = field(default_factory=dict)
+    report_dir: str = ""
 
 
 # ------------------------------------------------------------------ GPU
@@ -245,7 +248,7 @@ def _git_pinned(url, dest, commit, log):
 # which its own Google packages need). 0.2.2 has wheels for CPython 3.9-3.14 and no gencode/runtime check, so it works
 # with protobuf 3.20-7.x. Transformers accepts sentencepiece>=0.1.91 and does not constrain protobuf.
 PINS = {"sentencepiece": "sentencepiece==0.2.2", "protobuf": "protobuf>=3.20"}
-INSTALL_VERSION = "v4"  # bump to force a re-install in a runtime that an older notebook already set up
+INSTALL_VERSION = "v5"  # bump to force a re-install in a runtime that an older notebook already set up
 
 
 def core_requirements(comfy: str, gguf_dir: str) -> list[str]:
@@ -263,6 +266,102 @@ def core_requirements(comfy: str, gguf_dir: str) -> list[str]:
     return [r for r in reqs if not any(t in r.lower() for t in ("kokoro", "misaki", "en_core_web", "espeak"))]
 
 
+# Colab's CUDA PyTorch and the NumPy its compiled packages were built against must never be replaced by a dependency.
+PROTECTED = ("torch", "torchvision", "torchaudio", "numpy")
+
+
+def _installed_version(dist: str) -> str | None:
+    try:
+        from importlib.metadata import version
+        return version(dist)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def constraints_file(root: str, protect=PROTECTED) -> str:
+    path = os.path.join(root, "afs_constraints.txt")
+    lines = [f"{d}=={v}" for d in protect if (v := _installed_version(d))]
+    open(path, "w").write("\n".join(lines) + "\n")
+    return path
+
+
+def pip_install(specs: list[str], root: str = "/content", log=print, force=False) -> bool:
+    """Install a few packages without disturbing the protected ones. Never raises; returns success."""
+    if not specs:
+        return True
+    quoted = " ".join("'" + s.replace("'", "") + "'" for s in specs)
+    flags = "--force-reinstall --no-deps " if force else ""
+    for protect in (PROTECTED, PROTECTED[:3]):
+        try:
+            sh(f"{sys.executable} -m pip install -q {flags}-c {constraints_file(root, protect)} {quoted}", log)
+            if force:  # --no-deps above: now fill in anything missing, still constrained
+                sh(f"{sys.executable} -m pip install -q -c {constraints_file(root, protect)} {quoted}", log)
+            return True
+        except RuntimeError as e:
+            log(f"   pip could not install {quoted} with {', '.join(protect)} kept ({str(e)[-300:]})")
+    return False
+
+
+def pip_install_file(req_file: str, root: str, log=print):
+    """Whole requirement set, protected versions kept. Fallbacks: relax NumPy only, then one package at a time
+    (a package that still fails is reported by the doctor's import check instead of stopping setup here)."""
+    for protect in (PROTECTED, PROTECTED[:3]):
+        try:
+            sh(f"{sys.executable} -m pip install -q -c {constraints_file(root, protect)} -r {req_file}", log)
+            return
+        except RuntimeError as e:
+            log(f"   installing the full requirement set with {', '.join(protect)} kept failed: {str(e)[-500:]}")
+    log("   falling back to installing requirements one at a time")
+    for line in open(req_file).read().splitlines():
+        if line.strip():
+            pip_install([line.strip()], root, log)
+
+
+def reinstall_comfy(root: str, repo_dir: str, log=print):
+    """Repair for missing ComfyUI nodes: re-fetch the pinned repos, relink our node, reinstall requirements."""
+    comfy = os.path.join(root, "ComfyUI")
+    gg = os.path.join(comfy, "custom_nodes", "ComfyUI-GGUF")
+    for url, dest, commit in (("https://github.com/comfyanonymous/ComfyUI", comfy, COMFY_COMMIT),
+                              ("https://github.com/city96/ComfyUI-GGUF", gg, GGUF_COMMIT)):
+        try:
+            _git_pinned(url, dest, commit, log)
+            sh(f"git -C {dest} checkout -q -- . && git -C {dest} clean -qfd -e models -e input -e output -e user "
+               f"-e custom_nodes", log)
+        except RuntimeError as e:
+            log(f"   re-fetch of {url} failed ({str(e)[-300:]}); cloning fresh")
+            shutil.rmtree(dest, ignore_errors=True)
+            _git_pinned(url, dest, commit, log)
+    node_dst = os.path.join(comfy, "custom_nodes", "AnimeFightStudio")
+    if os.path.islink(node_dst) or not os.path.exists(node_dst):
+        if os.path.islink(node_dst):
+            os.remove(node_dst)
+        os.symlink(os.path.join(repo_dir, "comfy_nodes"), node_dst)
+    req_file = os.path.join(root, f"afs_requirements_{INSTALL_VERSION}.txt")
+    open(req_file, "w").write("\n".join(core_requirements(comfy, gg)))
+    pip_install_file(req_file, root, log)
+
+
+# Out-of-memory fallback ladder: each step trades resolution / segment length for memory.
+LADDER = [(832, 480, 73), (704, 400, 73), (640, 352, 57), (512, 288, 49)]
+
+
+def degrade(profile: Profile) -> bool:
+    """Move the profile one rung down the ladder. False when already at the bottom."""
+    cur = (profile.width, profile.height, profile.frames)
+    smaller = [r for r in LADDER if r[0] * r[1] * r[2] < cur[0] * cur[1] * cur[2]]
+    if not smaller:
+        return False
+    profile.width, profile.height, profile.frames = smaller[0]
+    profile.keyframe_candidates = 1
+    return True
+
+
+def is_oom(text: str) -> bool:
+    t = text.lower()
+    return any(k in t for k in ("out of memory", "outofmemory", "cuda error: out of memory", "allocation on device",
+                                "cublas_status_alloc_failed", "cudnn_status_alloc_failed"))
+
+
 def install(root: str, repo_dir: str, log=print):
     comfy = os.path.join(root, "ComfyUI")
     marker = os.path.join(root, f".afs_installed_{INSTALL_VERSION}_" + COMFY_COMMIT[:8])
@@ -278,9 +377,9 @@ def install(root: str, repo_dir: str, log=print):
     if not os.path.exists(node_dst):
         os.symlink(os.path.join(repo_dir, "comfy_nodes"), node_dst)
     reqs = core_requirements(comfy, gg)
-    req_file = os.path.join(root, "afs_requirements_v3.txt")  # versioned name: an old file can never be reused
+    req_file = os.path.join(root, f"afs_requirements_{INSTALL_VERSION}.txt")  # versioned: an old file is never reused
     open(req_file, "w").write("\n".join(reqs))
-    sh(f"{sys.executable} -m pip install -q -r {req_file}", log)
+    pip_install_file(req_file, root, log)
     install_tts(root, log)  # optional: never stops setup
     _install_node(log)
     for p in ["libnss3", "libdbus-1-3", "libatk1.0-0", "libatk-bridge2.0-0", "libgbm1", "libxkbcommon0", "libxrandr2",
@@ -288,9 +387,10 @@ def install(root: str, repo_dir: str, log=print):
               "libasound2t64"]:
         subprocess.run(f"apt-get install -y -qq {p} > /dev/null 2>&1", shell=True)
     rem = os.path.join(repo_dir, "remotion")
-    sh("npm install --no-audit --no-fund --loglevel=error", log, cwd=rem)
-    if not os.environ.get("REMOTION_BROWSER_EXECUTABLE"):
-        sh("npx remotion browser ensure", log, cwd=rem)
+    try:
+        repair_remotion(rem, log)
+    except Exception as e:  # noqa: BLE001
+        log(f"   Remotion setup incomplete ({str(e)[-300:]}); the startup check will repair it or use the ffmpeg editor")
     open(marker, "w").write(time.ctime())
     return comfy
 
@@ -331,8 +431,8 @@ def install_tts(root: str, log=print) -> bool:
         open(marker, "w").write("skipped: " + why)
         return False
     try:
-        pkgs = " ".join(f"'{p}'" for p in TTS_PACKAGES)
-        sh(f"{sys.executable} -m pip install -q {pkgs}", log)
+        if not pip_install(TTS_PACKAGES, root, log):
+            raise RuntimeError("pip could not install the TTS packages without replacing protected packages")
         subprocess.run("apt-get install -y -qq espeak-ng > /dev/null 2>&1", shell=True)  # Kokoro fallback phonemiser
         open(marker, "w").write("ok")
         log("✔ optional dialogue voice (Kokoro-82M) installed")
@@ -341,6 +441,15 @@ def install_tts(root: str, log=print) -> bool:
         log(f"ℹ optional dialogue voice skipped: install failed ({str(e)[-300:]}). Videos are made normally.")
         open(marker, "w").write(f"skipped: {e}")
         return False
+
+
+def repair_remotion(rem: str, log=print, clean=False):
+    if clean:
+        shutil.rmtree(os.path.join(rem, "node_modules"), ignore_errors=True)
+    _install_node(log)
+    sh("npm install --no-audit --no-fund --loglevel=error", log, cwd=rem)
+    if not os.environ.get("REMOTION_BROWSER_EXECUTABLE"):
+        sh("npx remotion browser ensure", log, cwd=rem)
 
 
 def _install_node(log):
@@ -404,12 +513,12 @@ def check_dependencies(comfy_dir: str, clip_path: str, log=print) -> dict:
     ok, info = _dep_check_once(comfy_dir, clip_path)
     if not ok:
         log("⚠ dependency check failed; repairing protobuf/sentencepiece:\n" + info[-800:])
-        sh(f"{sys.executable} -m pip install -q --force-reinstall --no-deps '{PINS['sentencepiece']}'", log)
+        pip_install([PINS["sentencepiece"]], os.path.dirname(comfy_dir), log, force=True)
         ok, info = _dep_check_once(comfy_dir, clip_path)
         import re
         m = re.search(r"gencode (\d+)\.(\d+)\.(\d+)", info) if not ok else None
         if m:  # last resort, only for the same protobuf mismatch: raise protobuf to the gencode version it asks for
-            sh(f"{sys.executable} -m pip install -q 'protobuf>={m.group(1)}.{m.group(2)}.{m.group(3)}'", log)
+            pip_install([f"protobuf>={m.group(1)}.{m.group(2)}.{m.group(3)}"], os.path.dirname(comfy_dir), log)
             ok, info = _dep_check_once(comfy_dir, clip_path)
     if not ok:
         raise RuntimeError("Dependency check failed after automatic repair (text-encoder tokenizer cannot load):\n"
@@ -436,6 +545,7 @@ def start_comfy(env: Env, extra_args: str = "", log=print) -> ComfyClient:
         subprocess.run(f"pkill -f 'main.py --listen 127.0.0.1 --port {port}'", shell=True)
         time.sleep(3)
     port = env.comfy_url.rsplit(":", 1)[1]
+    extra_args = f"{extra_args} {os.environ.get('AFS_COMFY_EXTRA', '')}".strip()  # tests: --cpu
     args = f"--listen 127.0.0.1 --port {port} --preview-method none --fp32-vae {extra_args}".strip()
     logf = open(os.path.join(env.root, "comfyui.log"), "a")
     _PROC["p"] = subprocess.Popen([sys.executable, "main.py", *args.split()], cwd=env.comfy_dir, stdout=logf,
@@ -487,26 +597,79 @@ def preflight(env: Env, log=print) -> ComfyClient:
     raise RuntimeError(f"ComfyUI preflight failed in every mode. Last error: {last_err}")
 
 
-def build_env(root: str = "/content", repo_dir: str | None = None, log=print, skip_install=False) -> Env:
+def build_env(root: str = "/content", repo_dir: str | None = None, log=print, skip_install=False, report=None) -> Env:
+    """Set up everything, checking and repairing each component before any GPU work. Raises only when something that
+    cannot be repaired automatically blocks generation; the report then says exactly what to do."""
+    from . import doctor
     repo_dir = repo_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    prof = detect_gpu()
-    log(f"GPU: {prof.gpu} ({prof.vram_gb} GB) → {prof.width}x{prof.height}, {prof.frames} frames/segment, {prof.steps} steps")
     cache, persistent, note = choose_cache(root)
     log(note)
+    rep = report or doctor.Report(os.path.join(cache, "diagnostics"), log)
+    allow_cpu = os.environ.get("AFS_ALLOW_CPU") == "1"  # tests only
+    if not doctor.check_gpu(rep, allow_cpu=allow_cpu):
+        raise RuntimeError(rep.failed[-1]["action"])
+    try:
+        prof = detect_gpu()
+    except RuntimeError:
+        if not allow_cpu:
+            raise
+        prof = Profile(gpu="cpu-test", vram_gb=0)
+    log(f"GPU: {prof.gpu} ({prof.vram_gb} GB) → {prof.width}x{prof.height}, {prof.frames} frames/segment, {prof.steps} steps")
     comfy = os.path.join(root, "ComfyUI") if skip_install else install(root, repo_dir, log)
     env = Env(root=root, cache=cache, persistent=persistent, comfy_dir=comfy, comfy_url="http://127.0.0.1:8188",
               remotion_dir=os.path.join(repo_dir, "remotion"), hf_cache=os.path.join(cache, "hf"),
-              outputs=os.path.join(cache, "outputs"), projects=os.path.join(cache, "projects"), profile=prof)
+              outputs=os.path.join(cache, "outputs"), projects=os.path.join(cache, "projects"), profile=prof,
+              report_dir=rep.out_dir)
     env.notes.append(note)
     os.makedirs(env.outputs, exist_ok=True)
     os.makedirs(env.projects, exist_ok=True)
     os.environ["HF_HOME"] = os.path.join(cache, "hf_home")
-    paths = fetch_models(cache, os.path.join(comfy, "models"), log)
+
+    env.features.update(doctor.check_packages(rep, lambda specs, force=False: pip_install(specs, root, log, force)))
+    doctor.check_tools(rep, lambda: _install_node(log))
+    doctor.check_disk(rep, root, cache)
+    doctor.check_comfy_nodes(rep, comfy, lambda: reinstall_comfy(root, repo_dir, log))
+    if rep.failed:
+        raise RuntimeError(rep.failed[-1]["action"] or rep.failed[-1]["detail"][:300])
+    try:
+        paths = fetch_models(cache, os.path.join(comfy, "models"), log)
+        rep.add("Models", doctor.OK, "UNet, text encoder, VAE, Real-ESRGAN and RIFE present and verified (size + content)")
+    except Exception as e:  # noqa: BLE001
+        rep.add("Models", doctor.FAILED, str(e), "Check that Google Drive has ~11 GB free, then Runtime → Run all. "
+                "Already-downloaded models are kept and reused.")
+        raise
     env.weights = {"esrgan": paths["esrgan"], "rife": paths["rife"],
                    "rife_arch": os.path.join(root, "ComfyUI-Frame-Interpolation", "vfi_models", "rife", "rife_arch.py")}
     prefetch_hf(cache, log)
-    check_dependencies(comfy, os.path.join(comfy, "models", "text_encoders", env.models.clip), log)
+    try:
+        d = check_dependencies(comfy, os.path.join(comfy, "models", "text_encoders", env.models.clip), log)
+        rep.add("Text-encoder tokenizer", doctor.OK, json.dumps(d["versions"]))
+    except Exception as e:  # noqa: BLE001
+        rep.add("Text-encoder tokenizer", doctor.FAILED, str(e)[-2000:], "Send this report.")
+        raise
+    env.assembler = doctor.check_assembly(
+        rep, env.remotion_dir, os.path.join(root, "afs_selftest"),
+        lambda clips, out: _test_render(env, clips, out, "remotion"),
+        lambda clips, out: _test_render(env, clips, out, "ffmpeg"),
+        lambda: repair_remotion(env.remotion_dir, log, clean=True))
+    if env.assembler == "none":
+        raise RuntimeError(rep.failed[-1]["action"])
+    if env.assembler == "ffmpeg":
+        env.notes.append("Final assembly uses the ffmpeg editor (Remotion is unavailable on this runtime).")
+    rep.extra["environment"] = env_to_json(env)
+    rep.save()
     return env
+
+
+def _test_render(env: Env, clips: list[str], out: str, which: str) -> str:
+    from . import assemble
+    pub = os.path.join(env.remotion_dir, "public")
+    wav = os.path.join(os.path.dirname(out), "hit.wav")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=f=180:d=0.3", "-ar", "48000", wav], check=True)
+    props = assemble.test_props(clips, pub, wav)
+    if which == "remotion":
+        return assemble.render_remotion(env.remotion_dir, props, out, timeout=900)
+    return assemble.render_ffmpeg(pub, props, out, timeout=600)
 
 
 def env_to_json(env: Env) -> str:

@@ -19,6 +19,7 @@ import traceback
 import numpy as np
 from PIL import Image
 
+from . import assemble as editors
 from . import audio, characters, enhance, qc, storyboard
 from .comfy import ComfyClient, ComfyError, wan_graph
 
@@ -66,6 +67,9 @@ class Job:
                     ins[k] = d
             self.state.update(inputs=ins, description=self.description, seconds=self.seconds, created=time.ctime())
             self.save()
+        ov = self.state.get("profile_override")
+        if ov:  # an earlier run had to lower resolution to fit in GPU memory: keep shots consistent
+            self.p.width, self.p.height, self.p.frames = ov["width"], ov["height"], ov["frames"]
         self.client = client or ComfyClient(env.comfy_url, env.comfy_dir)
         self.restart_comfy = restart_comfy
         self.use_llm = use_llm
@@ -81,15 +85,47 @@ class Job:
         return os.path.join(self.dir, *a)
 
     def _run(self, graph, what):
-        """Run a ComfyUI graph; if the server died (e.g. out-of-memory), restart it once and retry."""
+        """Run a ComfyUI graph; if the server died, restart it once and retry. Out-of-memory is raised as OOMError so
+        the caller can rebuild the graph at a lower resolution."""
+        from .setup import is_oom
         try:
             return self.client.run(graph, log=self.log)
         except (ComfyError, OSError, ConnectionError) as e:
-            if self.restart_comfy and not self.client.alive():
+            died = not self.client.alive()
+            if is_oom(str(e)) or (died and is_oom(self._comfy_tail())):
+                raise OOMError(str(e)) from e
+            if self.restart_comfy and died:
                 self.log(f"   ComfyUI stopped during {what} ({str(e)[:200]}); restarting and retrying")
                 self.client = self.restart_comfy()
                 return self.client.run(graph, log=self.log)
             raise
+
+    def _comfy_tail(self) -> str:
+        try:
+            return open(os.path.join(self.env.root, "comfyui.log")).read()[-4000:]
+        except OSError:
+            return ""
+
+    def _recover_oom(self, what: str) -> bool:
+        """Free memory and step down: low-VRAM ComfyUI first, then the resolution ladder. Persisted for resume."""
+        from .setup import degrade
+        self.oom_count = getattr(self, "oom_count", 0) + 1
+        if self.oom_count > 6:
+            return False
+        if self.restart_comfy:
+            self.client = self.restart_comfy(lowvram=True)
+        if self.oom_count == 1 and not self.state.get("profile_override"):
+            self.log(f"   ⚠ out of GPU memory during {what}: restarted ComfyUI in low-VRAM mode, retrying")
+            return True
+        if not degrade(self.p):
+            return False
+        self.state["profile_override"] = {"width": self.p.width, "height": self.p.height, "frames": self.p.frames}
+        self.state.setdefault("warnings", []).append(f"GPU memory: lowered to {self.p.width}x{self.p.height}, "
+                                                     f"{self.p.frames} frames per segment")
+        self.save()
+        self.log(f"   ⚠ out of GPU memory during {what}: continuing at {self.p.width}x{self.p.height}, "
+                 f"{self.p.frames} frames/segment (upscaled to the same output size)")
+        return True
 
     # -------------------------------------------------------------- stage 1: characters
     def prepare_characters(self):
@@ -221,14 +257,31 @@ class Job:
         prompt = storyboard.shot_prompt(shot, self.state["characters"], self.state["setting"])
         key_emb = qc.embed([key], self.env.hf_cache)[0]
         best = None
-        for attempt in range(p.max_retries + 1):
+        errors = []
+        attempt = 0
+        while attempt < p.max_retries + 1:
             seed = int(self.id, 16) % 10 ** 6 + 1000 * (i + 1) + 7919 * attempt
             cfg = p.cfg + (0.5 * attempt if best and "motion" in best[1].get("reason", "") else 0)
             self.log(f"   animating attempt {attempt + 1}/{p.max_retries + 1} (seed {seed}, cfg {cfg})")
             t0 = time.time()
-            files = self._run(wan_graph(self.env.models, prompt, storyboard.NEGATIVE, p.width, p.height, p.frames,
-                                        seed=seed, steps=p.steps, cfg=cfg, prefix=f"afs/{self.id}/{shot['id']}_a{attempt}",
-                                        start_image=key_name, end_image=end_name), "shot")
+            try:
+                files = self._run(wan_graph(self.env.models, prompt, storyboard.NEGATIVE, p.width, p.height, p.frames,
+                                            seed=seed, steps=p.steps, cfg=cfg,
+                                            prefix=f"afs/{self.id}/{shot['id']}_a{attempt}",
+                                            start_image=key_name, end_image=end_name), "shot")
+            except OOMError as e:
+                if self._recover_oom(f"{shot['id']}"):
+                    key_name = self.client.put_image(key)
+                    end_name = self.client.put_image(self.state["inputs"]["end"]) if end_name else None
+                    continue  # same attempt, smaller footprint
+                raise RuntimeError(f"out of GPU memory even at the smallest setting: {e}") from e
+            except Exception as e:  # noqa: BLE001  (a failed generation counts as a failed attempt)
+                errors.append(f"{type(e).__name__}: {str(e)[:300]}")
+                self.log(f"   attempt {attempt + 1} failed: {errors[-1]}")
+                attempt += 1
+                if self.restart_comfy and not self.client.alive():
+                    self.client = self.restart_comfy()
+                continue
             ok, rep = qc.shot_qc(files, p.frames, self.ref_embs(), key_emb, self.env.hf_cache)
             rep.update(seed=seed, attempt=attempt + 1, seconds=round(time.time() - t0))
             self.log(f"   QC: {rep['reason']} | motion {rep.get('motion', 0):.1f}, identity "
@@ -237,6 +290,9 @@ class Job:
                 best = (files, rep, ok)
             if ok:
                 break
+            attempt += 1
+        if best is None:
+            raise RuntimeError(f"{shot['id']}: every generation attempt failed: " + " | ".join(errors[-3:]))
         files, rep, ok = best
         if not ok:
             self.log(f"   ⚠ {shot['id']}: kept the best of {p.max_retries + 1} attempts ({rep['reason']})")
@@ -352,18 +408,17 @@ class Job:
                 props["dialogue"].append({"src": f"{self.id}/{os.path.basename(dl['path'])}", "from": start + int(0.2 * fps),
                                           "volume": 1.0})
             start += durs[i]
-        props_path = os.path.join(rem, f"props_{self.id}.json")
-        json.dump(props, open(props_path, "w"), indent=1)
+        json.dump(props, open(self.P("edit_props.json"), "w"), indent=1)
         out_local = self.P("final.mp4")
-        cmd = ["npx", "remotion", "render", "src/index.ts", "AnimeCut", out_local, f"--props={props_path}",
-               "--codec=h264", "--crf=17", "--audio-codec=aac", f"--concurrency={max(1, (os.cpu_count() or 2))}"]
-        if os.environ.get("REMOTION_BROWSER_EXECUTABLE"):
-            cmd.append("--browser-executable=" + os.environ["REMOTION_BROWSER_EXECUTABLE"])
-        self.log(f"⑤ Rendering final video with Remotion ({total} frames @ {fps} fps, {p.out_w}x{p.out_h})")
-        r = subprocess.run(cmd, cwd=rem, capture_output=True, text=True)
-        if r.returncode:
-            raise RuntimeError("Remotion render failed:\n" + (r.stdout + r.stderr)[-3000:])
-        return out_local
+        if getattr(self.env, "assembler", "remotion") == "remotion":
+            self.log(f"⑤ Rendering final video with Remotion ({total} frames @ {fps} fps, {p.out_w}x{p.out_h})")
+            try:
+                return editors.render_remotion(rem, props, out_local)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"   Remotion failed ({str(e)[-400:]}); switching to the ffmpeg editor")
+                self.state.setdefault("warnings", []).append("assembled with the ffmpeg editor (Remotion failed)")
+        self.log(f"⑤ Rendering final video with the ffmpeg editor ({total} frames @ {fps} fps, {p.out_w}x{p.out_h})")
+        return editors.render_ffmpeg(os.path.join(rem, "public"), props, out_local)
 
     # -------------------------------------------------------------- verification
     def verify(self, path: str) -> dict:
@@ -426,6 +481,10 @@ class Job:
         self.state["result"] = res
         self.save()
         return res
+
+
+class OOMError(RuntimeError):
+    pass
 
 
 def encode(frames: list[str], out: str, fps: int):

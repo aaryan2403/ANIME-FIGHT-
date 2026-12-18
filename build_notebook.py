@@ -1,4 +1,4 @@
-"""Builds AnimeFightStudio_v4.ipynb: one cell that sets everything up and shows the one-button UI.
+"""Builds AnimeFightStudio_v5.ipynb: one cell that sets everything up and shows the one-button UI.
 All project files are embedded, so the notebook works without access to the GitHub repository."""
 import json
 import os
@@ -20,6 +20,11 @@ use the interface that appears: upload character references, describe the fight,
 Everything after that is automatic: storyboard → keyframes → Wan 2.2 animation per segment → quality checks and automatic
 re-generation → RIFE interpolation → Real-ESRGAN upscaling → sound effects (plus optional voiced lines in "quotes" where the runtime supports Kokoro TTS) →
 Remotion transitions and effects → verified MP4, saved to Google Drive.
+
+**Self-repairing:** before any GPU work the notebook checks every component (GPU, Python packages, ComfyUI nodes,
+models, text-encoder tokenizer, video editor), repairs what it can and switches to fallbacks where needed (low-VRAM
+mode and lower resolution on out-of-memory, the ffmpeg editor if Remotion cannot run). A report is written to
+`My Drive/AnimeFightStudio/diagnostics/latest_report.txt`; it names any action only you can take.
 
 **Disconnected or reset?** Run all again and press Generate with the same inputs: finished segments are reused.
 
@@ -60,7 +65,7 @@ demo, runner = app.launch(root="/content", repo_dir=REPO, share=True)
 '''
 
 
-def build(out=os.path.join(HERE, "AnimeFightStudio_v4.ipynb")):
+def build(out=os.path.join(HERE, "AnimeFightStudio_v5.ipynb")):
     version = EMBED["afs/__init__.py"].split('__version__ = "')[1].split('"')[0]
     src = CELL.replace("__FILES__", repr(json.dumps(EMBED))).replace("__VERSION__", version)
     nb = {
