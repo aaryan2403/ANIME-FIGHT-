@@ -241,6 +241,19 @@ def _git_pinned(url, dest, commit, log):
     sh(f"git -C {dest} fetch -q origin {commit} && git -C {dest} checkout -q {commit}", log)
 
 
+def core_requirements(comfy: str, gguf_dir: str) -> list[str]:
+    """Everything the pipeline needs, minus PyTorch (Colab's CUDA build is kept) and minus optional TTS."""
+    skip = {"torch", "torchvision", "torchaudio"}
+    reqs = []
+    for f in (os.path.join(comfy, "requirements.txt"), os.path.join(gguf_dir, "requirements.txt")):
+        for line in open(f):
+            line = line.split("#")[0].strip()
+            name = line.replace(">", "=").replace("<", "=").replace("~", "=").replace("[", "=").split("=")[0].strip()
+            if line and name not in skip:
+                reqs.append(line)
+    return reqs + ["huggingface_hub", "rembg[gpu]", "onnxruntime-gpu", "gradio>=5", "soundfile", "packaging"]
+
+
 def install(root: str, repo_dir: str, log=print):
     comfy = os.path.join(root, "ComfyUI")
     marker = os.path.join(root, ".afs_installed_" + COMFY_COMMIT[:8])
@@ -255,21 +268,10 @@ def install(root: str, repo_dir: str, log=print):
     node_dst = os.path.join(comfy, "custom_nodes", "AnimeFightStudio")
     if not os.path.exists(node_dst):
         os.symlink(os.path.join(repo_dir, "comfy_nodes"), node_dst)
-    skip = {"torch", "torchvision", "torchaudio"}  # keep Colab's CUDA build
-    reqs = []
-    for f in (os.path.join(comfy, "requirements.txt"), os.path.join(gg, "requirements.txt")):
-        for line in open(f):
-            line = line.split("#")[0].strip()
-            name = line.replace(">", "=").replace("<", "=").replace("~", "=").replace("[", "=").split("=")[0].strip()
-            if line and name not in skip:
-                reqs.append(line)
-    reqs += ["huggingface_hub", "rembg[gpu]", "onnxruntime-gpu", "gradio>=5", "kokoro>=0.9", "soundfile", "misaki[en]",
-             # Kokoro's phonemiser loads this spaCy model on first use; installing it up front avoids a runtime download
-             "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/"
-             "en_core_web_sm-3.8.0-py3-none-any.whl"]
+    reqs = core_requirements(comfy, gg)
     open(os.path.join(root, "afs_requirements.txt"), "w").write("\n".join(reqs))
     sh(f"{sys.executable} -m pip install -q -r {root}/afs_requirements.txt", log)
-    subprocess.run("apt-get install -y -qq espeak-ng > /dev/null 2>&1", shell=True)  # Kokoro fallback phonemiser
+    install_tts(root, log)  # optional: never stops setup
     _install_node(log)
     for p in ["libnss3", "libdbus-1-3", "libatk1.0-0", "libatk-bridge2.0-0", "libgbm1", "libxkbcommon0", "libxrandr2",
               "libxfixes3", "libxcomposite1", "libxdamage1", "libpango-1.0-0", "libcairo2", "libcups2", "libasound2",
@@ -281,6 +283,54 @@ def install(root: str, repo_dir: str, log=print):
         sh("npx remotion browser ensure", log, cwd=rem)
     open(marker, "w").write(time.ctime())
     return comfy
+
+
+TTS_PACKAGES = ["kokoro>=0.9", "misaki[en]",
+                # Kokoro's phonemiser loads this spaCy model on first use; installing it up front avoids a runtime download
+                "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/"
+                "en_core_web_sm-3.8.0-py3-none-any.whl"]
+
+
+def tts_supported(log=print) -> tuple[bool, str]:
+    """Is there a Kokoro release for this Python? Reads Requires-Python from PyPI (falls back to the known <3.13)."""
+    py = ".".join(map(str, sys.version_info[:3]))
+    spec = "<3.13,>=3.10"
+    try:
+        info = json.load(urllib.request.urlopen("https://pypi.org/pypi/kokoro/json", timeout=20))["info"]
+        spec = info.get("requires_python") or spec
+    except Exception as e:  # noqa: BLE001
+        log(f"   (could not reach PyPI to check Kokoro's Python support: {e}; assuming {spec})")
+    try:
+        from packaging.specifiers import SpecifierSet
+        ok = SpecifierSet(spec).contains(py)
+    except Exception:  # noqa: BLE001
+        ok = sys.version_info[:2] < (3, 13)
+    return ok, f"Kokoro needs Python {spec}; this runtime has {py}"
+
+
+def install_tts(root: str, log=print) -> bool:
+    """Optional dialogue voice (Kokoro-82M). Skipped, with a note, when this Python has no Kokoro release or the
+    install fails; the rest of the pipeline (animation, combat SFX, assembly) does not depend on it."""
+    marker = os.path.join(root, ".afs_tts")
+    if os.path.exists(marker):
+        return open(marker).read().startswith("ok")
+    ok, why = tts_supported(log)
+    if not ok:
+        log(f"ℹ optional dialogue voice skipped: {why}. Videos are made normally, with sound effects; "
+            "quoted lines are not voiced.")
+        open(marker, "w").write("skipped: " + why)
+        return False
+    try:
+        pkgs = " ".join(f"'{p}'" for p in TTS_PACKAGES)
+        sh(f"{sys.executable} -m pip install -q {pkgs}", log)
+        subprocess.run("apt-get install -y -qq espeak-ng > /dev/null 2>&1", shell=True)  # Kokoro fallback phonemiser
+        open(marker, "w").write("ok")
+        log("✔ optional dialogue voice (Kokoro-82M) installed")
+        return True
+    except Exception as e:  # noqa: BLE001
+        log(f"ℹ optional dialogue voice skipped: install failed ({str(e)[-300:]}). Videos are made normally.")
+        open(marker, "w").write(f"skipped: {e}")
+        return False
 
 
 def _install_node(log):

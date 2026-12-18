@@ -34,7 +34,7 @@ segments, keyframes, captions and the storyboard are reused from Drive; work res
 | Quality checks + regeneration | black/NaN, frozen, flicker, CLIP distortion score, CLIP morph check, CLIP identity drift → up to 3 attempts per segment, best kept |
 | Frame interpolation | RIFE 4.7 ×2 → 48 fps |
 | Resolution enhancement | Real-ESRGAN animevideo-v3 ×4 → 1920×1080 |
-| Sound | procedural SFX (whoosh, impact, block, lightning, rumble, wind, charge, slide) placed on detected motion peaks; optional dialogue with Kokoro-82M TTS for lines in quotes |
+| Sound | procedural SFX (whoosh, impact, block, lightning, rumble, wind, charge, slide) placed on detected motion peaks; optional dialogue with Kokoro-82M TTS for lines in quotes (installed only where the Python version supports it) |
 | Transitions | Remotion TransitionSeries: fade, whip-slide, flash-cut, hard cut |
 | Assembly + verification | Remotion H.264/AAC MP4; checked for duration, streams, black frames, motion and audio level before it is reported as done |
 
@@ -59,7 +59,10 @@ segments, keyframes, captions and the storyboard are reused from Drive; work res
   possibly across several Colab sessions (resume handles this).
 * **Drive space.** ~10 GB of models; with less free space models are re-downloaded each session.
 * Uses a Gradio public share link (free, unguessable, expires) so the UI works inside Colab.
-* Dialogue is voice-over (no lip sync; shots are full-body by design). English voices only.
+* **Dialogue voice is optional.** Kokoro-82M only publishes releases for Python 3.10–3.12. Setup reads Kokoro's
+  supported Python range from PyPI and skips it on newer runtimes (Colab currently runs 3.13+), with a note in the
+  log; quoted lines are then not voiced. Animation, combat sound effects and assembly do not depend on it. When it is
+  available, dialogue is English voice-over without lip sync (shots are full-body by design).
 * Only use characters you have the rights to.
 
 ## Layout
