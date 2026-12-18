@@ -1,0 +1,386 @@
+"""Environment setup for Colab: GPU profile, persistent cache, pinned installs, verified models, ComfyUI + preflight."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass, field, asdict
+
+from .comfy import ComfyClient, ComfyError, WanModels, preflight_graph
+
+COMFY_COMMIT = "a9d0f809a72b3987c2eb14592d2d8911493578fa"
+GGUF_COMMIT = "6ea2651e7df66d7585f6ffee804b20e92fb38b8a"
+VFI_COMMIT = "1dc610da0a3785753c8746eea1ffda77db1b2665"
+
+# Every model: candidate sources (first that verifies wins) + a verifier.
+MODELS = {
+    "unet": {"file": "Wan2.2-TI2V-5B-Q6_K.gguf", "dir": "unet", "kind": "gguf_wan",
+             "sources": [("QuantStack/Wan2.2-TI2V-5B-GGUF", "Wan2.2-TI2V-5B-Q6_K.gguf"),
+                         ("unsloth/Wan2.2-TI2V-5B-GGUF", "Wan2.2-TI2V-5B-Q6_K.gguf")]},
+    "clip": {"file": "umt5-xxl-encoder-Q5_K_M.gguf", "dir": "text_encoders", "kind": "gguf_t5",
+             "sources": [("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q5_K_M.gguf")]},
+    "vae": {"file": "wan2.2_vae.safetensors", "dir": "vae", "kind": "wan22_vae",
+            "sources": [("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/vae/wan2.2_vae.safetensors"),
+                        ("QuantStack/Wan2.2-TI2V-5B-GGUF", "VAE/Wan2.2_VAE.safetensors")]},
+    "esrgan": {"file": "realesr-animevideov3.pth", "dir": "upscale_models", "kind": "torch",
+               "urls": ["https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth"]},
+    "rife": {"file": "rife47.pth", "dir": "vfi", "kind": "torch",
+             "urls": ["https://github.com/styler00dollar/VSGAN-tensorrt-docker/releases/download/models/rife47.pth",
+                      "https://huggingface.co/marduk191/rife/resolve/main/rife47.pth",
+                      "https://huggingface.co/MachineDelusions/RIFE/resolve/main/rife47.pth"]},
+}
+HF_AUX = ["Qwen/Qwen2.5-1.5B-Instruct", "florence-community/Florence-2-base", "openai/clip-vit-base-patch32"]
+
+
+@dataclass
+class Profile:
+    gpu: str
+    vram_gb: float
+    width: int = 832
+    height: int = 480
+    frames: int = 73          # 3.04 s per segment at 24 fps
+    steps: int = 20
+    cfg: float = 5.0
+    max_retries: int = 2
+    keyframe_candidates: int = 2
+    interpolate: bool = True  # RIFE x2 -> 48 fps output
+    upscale: bool = True      # Real-ESRGAN animevideo v3 -> 1080p
+    out_w: int = 1920
+    out_h: int = 1080
+
+
+@dataclass
+class Env:
+    root: str
+    cache: str
+    persistent: bool
+    comfy_dir: str
+    comfy_url: str
+    remotion_dir: str
+    hf_cache: str
+    outputs: str
+    projects: str
+    profile: Profile
+    models: WanModels = field(default_factory=WanModels)
+    weights: dict = field(default_factory=dict)
+    notes: list = field(default_factory=list)
+
+
+# ------------------------------------------------------------------ GPU
+def detect_gpu() -> Profile:
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, check=True).stdout.strip().splitlines()[0]
+        name, mem = [x.strip() for x in out.split(",")]
+        vram = float(mem) / 1024
+    except Exception:
+        raise RuntimeError("No NVIDIA GPU found. In Colab: Runtime → Change runtime type → T4 GPU → Save, then run again.")
+    p = Profile(gpu=name, vram_gb=round(vram, 1))
+    if vram < 11:
+        p.width, p.height, p.steps, p.upscale = 640, 352, 16, True
+    elif vram >= 22:  # L4/A100 class: more steps, native 1024x576
+        p.width, p.height, p.steps = 1024, 576, 24
+    return p
+
+
+# ------------------------------------------------------------------ cache
+def choose_cache(root="/content", need_gb=11.0, drive_root="/content/drive/MyDrive") -> tuple[str, bool, str]:
+    if os.path.isdir(drive_root):
+        d = os.path.join(drive_root, "AnimeFightStudio")
+        os.makedirs(d, exist_ok=True)
+        free = shutil.disk_usage(d).free / 2 ** 30
+        have = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(os.path.join(d, "models")) for f in fs) / 2 ** 30 \
+            if os.path.isdir(os.path.join(d, "models")) else 0.0
+        if free + have >= need_gb:
+            return d, True, f"Google Drive cache: {d} ({free:.1f} GB free)"
+        return d, True, (f"Google Drive has only {free:.1f} GB free (models need ~{need_gb:.0f} GB): models stay on the "
+                         f"Colab disk this session; projects and videos are still saved to Drive")
+    d = os.path.join(root, "afs_cache")
+    os.makedirs(d, exist_ok=True)
+    return d, False, "No Google Drive mounted: progress survives a browser disconnect but NOT a runtime reset"
+
+
+# ------------------------------------------------------------------ verification
+def _gguf_arch(path: str) -> str | None:
+    try:
+        from gguf import GGUFReader
+        r = GGUFReader(path)
+        f = r.fields.get("general.architecture")
+        return bytes(f.parts[f.data[0]]).decode() if f else None
+    except Exception:
+        return None
+
+
+def _safetensors_keys(path: str) -> dict:
+    with open(path, "rb") as fh:
+        n = struct.unpack("<Q", fh.read(8))[0]
+        if n > 100 * 2 ** 20:
+            raise ValueError("bad safetensors header")
+        return json.loads(fh.read(n))
+
+
+def verify_model(kind: str, path: str, expected_size: int | None = None) -> tuple[bool, str]:
+    if not os.path.exists(path):
+        return False, "missing"
+    size = os.path.getsize(path)
+    if expected_size and size != expected_size:
+        return False, f"size {size} != expected {expected_size} (truncated download)"
+    try:
+        if kind.startswith("gguf"):
+            with open(path, "rb") as fh:
+                if fh.read(4) != b"GGUF":
+                    return False, "not a GGUF file"
+            arch = _gguf_arch(path)
+            if kind == "gguf_wan" and arch not in (None, "wan"):
+                return False, f"GGUF architecture is '{arch}', expected 'wan'"
+            if kind == "gguf_t5" and arch not in (None, "t5", "t5encoder", "umt5"):
+                return False, f"text encoder GGUF architecture is '{arch}', expected a T5/UMT5 encoder"
+        elif kind == "wan22_vae":
+            hdr = _safetensors_keys(path)
+            if "decoder.upsamples.0.upsamples.0.residual.2.weight" not in hdr:
+                return False, "this is not the Wan 2.2 VAE (likely the Wan 2.1 VAE: 16-channel latents, incompatible with TI2V-5B)"
+            conv = hdr.get("encoder.conv1.weight", {}).get("shape")
+            if conv and conv[1] != 12:
+                return False, f"VAE encoder input channels {conv[1]} != 12 (wrong VAE variant)"
+        elif kind == "torch":
+            if size < 100_000:
+                return False, "file too small"
+    except Exception as e:  # noqa: BLE001
+        return False, f"unreadable: {e}"
+    return True, "ok"
+
+
+def _hf_size(repo, path):
+    from huggingface_hub import HfApi
+    return HfApi().get_paths_info(repo, [path])[0].size
+
+
+def fetch_models(cache: str, local_models: str, log=print) -> dict:
+    """Download (or reuse) every model into the persistent cache, verify, then copy to fast local disk."""
+    from huggingface_hub import hf_hub_download
+    store = os.path.join(cache, "models")
+    os.makedirs(store, exist_ok=True)
+    paths = {}
+    for key, spec in MODELS.items():
+        dst_cache = os.path.join(store, spec["file"])
+        ok = False
+        for src in spec.get("sources", []):
+            try:
+                expected = _hf_size(*src)
+            except Exception as e:  # noqa: BLE001
+                log(f"   {key}: cannot query {src[0]} ({e}); trying next source")
+                continue
+            good, why = verify_model(spec["kind"], dst_cache, expected)
+            if not good:
+                if os.path.exists(dst_cache):
+                    log(f"   {key}: cached copy rejected ({why}); re-downloading")
+                    os.remove(dst_cache)
+                log(f"↓ {key}: {src[0]}/{src[1]} ({expected / 2 ** 30:.2f} GB)")
+                f = hf_hub_download(src[0], src[1], cache_dir=os.path.join(cache, "hf_dl"))
+                shutil.copy(f, dst_cache + ".part")
+                os.replace(dst_cache + ".part", dst_cache)
+                shutil.rmtree(os.path.join(cache, "hf_dl"), ignore_errors=True)
+                good, why = verify_model(spec["kind"], dst_cache, expected)
+            if good:
+                ok = True
+                break
+            log(f"   {key}: {src[0]} failed verification ({why}); trying next source")
+        for url in spec.get("urls", []):
+            if ok:
+                break
+            good, _ = verify_model(spec["kind"], dst_cache)
+            if not good:
+                log(f"↓ {key}: {url}")
+                try:
+                    urllib.request.urlretrieve(url, dst_cache + ".part")
+                    os.replace(dst_cache + ".part", dst_cache)
+                except Exception as e:  # noqa: BLE001
+                    log(f"   {key}: download failed ({e})")
+                    continue
+            ok = verify_model(spec["kind"], dst_cache)[0]
+        if not ok:
+            raise RuntimeError(f"Could not obtain a verified copy of {spec['file']}")
+        # local working copy (Drive FUSE is slow for repeated model loads)
+        local_dir = os.path.join(local_models, spec["dir"])
+        os.makedirs(local_dir, exist_ok=True)
+        local = os.path.join(local_dir, spec["file"])
+        if not (os.path.exists(local) and os.path.getsize(local) == os.path.getsize(dst_cache)):
+            if os.path.realpath(dst_cache) != os.path.realpath(local):
+                shutil.copy(dst_cache, local + ".part")
+                os.replace(local + ".part", local)
+        paths[key] = local
+        log(f"✔ {spec['file']} verified")
+    return paths
+
+
+def prefetch_hf(cache: str, log=print):
+    from huggingface_hub import snapshot_download
+    for repo in HF_AUX:
+        snapshot_download(repo, cache_dir=os.path.join(cache, "hf"),
+                          allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.py", "merges.txt", "vocab*"])
+        log(f"✔ {repo}")
+
+
+# ------------------------------------------------------------------ installs
+def sh(cmd, log=print, cwd=None):
+    log(f"$ {cmd[:150]}")
+    r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"command failed ({r.returncode}): {cmd}\n{(r.stdout + r.stderr)[-3000:]}")
+    return r.stdout
+
+
+def _git_pinned(url, dest, commit, log):
+    if not os.path.exists(os.path.join(dest, ".git")):
+        sh(f"git clone -q --filter=blob:none {url} {dest}", log)
+    sh(f"git -C {dest} fetch -q origin {commit} && git -C {dest} checkout -q {commit}", log)
+
+
+def install(root: str, repo_dir: str, log=print):
+    comfy = os.path.join(root, "ComfyUI")
+    marker = os.path.join(root, ".afs_installed_" + COMFY_COMMIT[:8])
+    if os.path.exists(marker):
+        log("✔ dependencies already installed in this runtime")
+        return comfy
+    _git_pinned("https://github.com/comfyanonymous/ComfyUI", comfy, COMFY_COMMIT, log)
+    gg = os.path.join(comfy, "custom_nodes", "ComfyUI-GGUF")
+    _git_pinned("https://github.com/city96/ComfyUI-GGUF", gg, GGUF_COMMIT, log)
+    vfi = os.path.join(root, "ComfyUI-Frame-Interpolation")
+    _git_pinned("https://github.com/Fannovel16/ComfyUI-Frame-Interpolation", vfi, VFI_COMMIT, log)
+    node_dst = os.path.join(comfy, "custom_nodes", "AnimeFightStudio")
+    if not os.path.exists(node_dst):
+        os.symlink(os.path.join(repo_dir, "comfy_nodes"), node_dst)
+    skip = {"torch", "torchvision", "torchaudio"}  # keep Colab's CUDA build
+    reqs = []
+    for f in (os.path.join(comfy, "requirements.txt"), os.path.join(gg, "requirements.txt")):
+        for line in open(f):
+            line = line.split("#")[0].strip()
+            name = line.replace(">", "=").replace("<", "=").replace("~", "=").replace("[", "=").split("=")[0].strip()
+            if line and name not in skip:
+                reqs.append(line)
+    reqs += ["huggingface_hub", "rembg[gpu]", "onnxruntime-gpu", "gradio>=5", "kokoro>=0.9", "soundfile", "misaki[en]",
+             # Kokoro's phonemiser loads this spaCy model on first use; installing it up front avoids a runtime download
+             "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/"
+             "en_core_web_sm-3.8.0-py3-none-any.whl"]
+    open(os.path.join(root, "afs_requirements.txt"), "w").write("\n".join(reqs))
+    sh(f"{sys.executable} -m pip install -q -r {root}/afs_requirements.txt", log)
+    subprocess.run("apt-get install -y -qq espeak-ng > /dev/null 2>&1", shell=True)  # Kokoro fallback phonemiser
+    _install_node(log)
+    for p in ["libnss3", "libdbus-1-3", "libatk1.0-0", "libatk-bridge2.0-0", "libgbm1", "libxkbcommon0", "libxrandr2",
+              "libxfixes3", "libxcomposite1", "libxdamage1", "libpango-1.0-0", "libcairo2", "libcups2", "libasound2",
+              "libasound2t64"]:
+        subprocess.run(f"apt-get install -y -qq {p} > /dev/null 2>&1", shell=True)
+    rem = os.path.join(repo_dir, "remotion")
+    sh("npm install --no-audit --no-fund --loglevel=error", log, cwd=rem)
+    if not os.environ.get("REMOTION_BROWSER_EXECUTABLE"):
+        sh("npx remotion browser ensure", log, cwd=rem)
+    open(marker, "w").write(time.ctime())
+    return comfy
+
+
+def _install_node(log):
+    def ok():
+        try:
+            v = subprocess.run(["node", "-v"], capture_output=True, text=True).stdout.strip().lstrip("v").split(".")
+            a, b = int(v[0]), int(v[1])
+            return (a == 20 and b >= 19) or (a == 22 and b >= 13) or a >= 24
+        except Exception:
+            return False
+    if ok():
+        return
+    idx = json.load(urllib.request.urlopen("https://nodejs.org/dist/index.json"))
+    ver = next(r["version"] for r in idx if r["version"].startswith("v22."))
+    sh(f"mkdir -p /opt/node && curl -fsSL https://nodejs.org/dist/{ver}/node-{ver}-linux-x64.tar.xz | "
+       f"tar -xJ -C /opt/node --strip-components=1", log)
+    os.environ["PATH"] = "/opt/node/bin:" + os.environ["PATH"]
+
+
+# ------------------------------------------------------------------ ComfyUI process
+_PROC = {}
+
+
+def start_comfy(env: Env, extra_args: str = "", log=print) -> ComfyClient:
+    client = ComfyClient(env.comfy_url, env.comfy_dir)
+    if client.alive():
+        return client
+    port = env.comfy_url.rsplit(":", 1)[1]
+    args = f"--listen 127.0.0.1 --port {port} --preview-method none --fp32-vae {extra_args}".strip()
+    logf = open(os.path.join(env.root, "comfyui.log"), "a")
+    _PROC["p"] = subprocess.Popen([sys.executable, "main.py", *args.split()], cwd=env.comfy_dir, stdout=logf,
+                                  stderr=subprocess.STDOUT)
+    log(f"starting ComfyUI ({args})")
+    client.wait_ready(900)
+    return client
+
+
+def stop_comfy():
+    p = _PROC.pop("p", None)
+    if p:
+        p.terminate()
+        try:
+            p.wait(30)
+        except Exception:
+            p.kill()
+
+
+def comfy_log_tail(env: Env, n=40) -> str:
+    try:
+        return "".join(open(os.path.join(env.root, "comfyui.log")).readlines()[-n:])
+    except Exception:
+        return ""
+
+
+def preflight(env: Env, log=print) -> ComfyClient:
+    """Load UNet + text encoder + VAE and run a tiny generation. Auto-repair on failure."""
+    attempts = [("", "default"), ("--lowvram", "low-VRAM mode"), ("--novram", "CPU-offload mode")]
+    last_err = None
+    for extra, label in attempts:
+        client = start_comfy(env, extra, log)
+        try:
+            t0 = time.time()
+            files = client.run(preflight_graph(env.models), timeout=1800, log=log)
+            from .qc import still_qc
+            good, why = still_qc(files[0])
+            if not good:
+                raise ComfyError(f"preflight produced a {why} frame")
+            log(f"✔ preflight passed in {label} ({time.time() - t0:.0f}s): UNet, text encoder and VAE all working")
+            if extra:
+                env.notes.append(f"ComfyUI is running in {label} because the default mode failed: {last_err}")
+            return client
+        except Exception as e:  # noqa: BLE001
+            last_err = str(e)[:600]
+            log(f"✖ preflight failed in {label}: {last_err}\n{comfy_log_tail(env, 15)}")
+            stop_comfy()
+            time.sleep(3)
+    raise RuntimeError(f"ComfyUI preflight failed in every mode. Last error: {last_err}")
+
+
+def build_env(root: str = "/content", repo_dir: str | None = None, log=print, skip_install=False) -> Env:
+    repo_dir = repo_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    prof = detect_gpu()
+    log(f"GPU: {prof.gpu} ({prof.vram_gb} GB) → {prof.width}x{prof.height}, {prof.frames} frames/segment, {prof.steps} steps")
+    cache, persistent, note = choose_cache(root)
+    log(note)
+    comfy = os.path.join(root, "ComfyUI") if skip_install else install(root, repo_dir, log)
+    env = Env(root=root, cache=cache, persistent=persistent, comfy_dir=comfy, comfy_url="http://127.0.0.1:8188",
+              remotion_dir=os.path.join(repo_dir, "remotion"), hf_cache=os.path.join(cache, "hf"),
+              outputs=os.path.join(cache, "outputs"), projects=os.path.join(cache, "projects"), profile=prof)
+    env.notes.append(note)
+    os.makedirs(env.outputs, exist_ok=True)
+    os.makedirs(env.projects, exist_ok=True)
+    os.environ["HF_HOME"] = os.path.join(cache, "hf_home")
+    paths = fetch_models(cache, os.path.join(comfy, "models"), log)
+    env.weights = {"esrgan": paths["esrgan"], "rife": paths["rife"],
+                   "rife_arch": os.path.join(root, "ComfyUI-Frame-Interpolation", "vfi_models", "rife", "rife_arch.py")}
+    prefetch_hf(cache, log)
+    return env
+
+
+def env_to_json(env: Env) -> str:
+    d = asdict(env)
+    return json.dumps(d, indent=1)
