@@ -8,7 +8,8 @@ optional start and end images. Then press **Generate Video**.
 
 ## Run it
 
-1. Open `AnimeFightStudio.ipynb` in Google Colab (File → Upload notebook).
+1. Open `AnimeFightStudio_v3.ipynb` in Google Colab:
+   https://colab.research.google.com/github/aaryan2403/ANIME-FIGHT-/blob/main/AnimeFightStudio_v3.ipynb
 2. `Runtime → Change runtime type → T4 GPU → Save`.
 3. `Runtime → Run all`, approve Google Drive access.
 4. In the interface that appears: upload references, write the description (spoken lines go in `"quotes"`), pick a
@@ -72,5 +73,5 @@ afs/            pipeline package (setup, comfy, storyboard, characters, qc, enha
 comfy_nodes/    AFSWanStartEndLatent ComfyUI node
 remotion/       AnimeCut composition (transitions, effects, audio)
 tests/          smoke test against real ComfyUI, mock ComfyUI, end-to-end pipeline test
-build_notebook.py → AnimeFightStudio.ipynb
+build_notebook.py → AnimeFightStudio_v3.ipynb
 ```

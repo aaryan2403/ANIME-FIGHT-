@@ -251,7 +251,9 @@ def core_requirements(comfy: str, gguf_dir: str) -> list[str]:
             name = line.replace(">", "=").replace("<", "=").replace("~", "=").replace("[", "=").split("=")[0].strip()
             if line and name not in skip:
                 reqs.append(line)
-    return reqs + ["huggingface_hub", "rembg[gpu]", "onnxruntime-gpu", "gradio>=5", "soundfile", "packaging"]
+    reqs += ["huggingface_hub", "rembg[gpu]", "onnxruntime-gpu", "gradio>=5", "soundfile", "packaging"]
+    # TTS is never mandatory: whatever the sources say, keep it out of the required install
+    return [r for r in reqs if not any(t in r.lower() for t in ("kokoro", "misaki", "en_core_web", "espeak"))]
 
 
 def install(root: str, repo_dir: str, log=print):
@@ -269,8 +271,9 @@ def install(root: str, repo_dir: str, log=print):
     if not os.path.exists(node_dst):
         os.symlink(os.path.join(repo_dir, "comfy_nodes"), node_dst)
     reqs = core_requirements(comfy, gg)
-    open(os.path.join(root, "afs_requirements.txt"), "w").write("\n".join(reqs))
-    sh(f"{sys.executable} -m pip install -q -r {root}/afs_requirements.txt", log)
+    req_file = os.path.join(root, "afs_requirements_v3.txt")  # versioned name: an old file can never be reused
+    open(req_file, "w").write("\n".join(reqs))
+    sh(f"{sys.executable} -m pip install -q -r {req_file}", log)
     install_tts(root, log)  # optional: never stops setup
     _install_node(log)
     for p in ["libnss3", "libdbus-1-3", "libatk1.0-0", "libatk-bridge2.0-0", "libgbm1", "libxkbcommon0", "libxrandr2",

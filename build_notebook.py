@@ -1,4 +1,4 @@
-"""Builds AnimeFightStudio.ipynb: one cell that sets everything up and shows the one-button UI.
+"""Builds AnimeFightStudio_v3.ipynb: one cell that sets everything up and shows the one-button UI.
 All project files are embedded, so the notebook works without access to the GitHub repository."""
 import json
 import os
@@ -18,14 +18,14 @@ INTRO = """# 🎬 Anime Fight Studio — Wan 2.2 + ComfyUI + Remotion on a free 
 use the interface that appears: upload character references, describe the fight, choose a length, press **Generate Video**.
 
 Everything after that is automatic: storyboard → keyframes → Wan 2.2 animation per segment → quality checks and automatic
-re-generation → RIFE interpolation → Real-ESRGAN upscaling → sound effects (and voiced lines you put in "quotes") →
+re-generation → RIFE interpolation → Real-ESRGAN upscaling → sound effects (plus optional voiced lines in "quotes" where the runtime supports Kokoro TTS) →
 Remotion transitions and effects → verified MP4, saved to Google Drive.
 
 **Disconnected or reset?** Run all again and press Generate with the same inputs: finished segments are reused.
 
 Free & open tools only: ComfyUI (GPL-3.0), Wan 2.2 TI2V-5B (Apache-2.0, GGUF by QuantStack), UMT5 GGUF (city96),
 Qwen2.5-1.5B-Instruct (Apache-2.0), Florence-2 (MIT), CLIP (MIT), rembg isnet-anime (MIT), RIFE (MIT),
-Real-ESRGAN (BSD-3), Kokoro-82M (Apache-2.0), Remotion (free for individuals and teams of up to 3)."""
+Real-ESRGAN (BSD-3), optional Kokoro-82M (Apache-2.0), Remotion (free for individuals and teams of up to 3)."""
 
 CELL = '''#@title ▶ Set up and open Anime Fight Studio { display-mode: "form" }
 #@markdown Keep projects, models and finished videos on Google Drive (recommended — survives runtime resets).
@@ -44,14 +44,25 @@ for rel, text in FILES.items():
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as fh:
         fh.write(text)
+# forget any studio code an earlier run loaded into this runtime, so the files written above are the ones used
+for _m in [m for m in list(sys.modules) if m == "afs" or m.startswith("afs.")]:
+    del sys.modules[_m]
+if REPO in sys.path:
+    sys.path.remove(REPO)
 sys.path.insert(0, REPO)
-from afs import app
+from afs import app, setup as _afs_setup
+import afs as _afs
+assert _afs.__file__.startswith(REPO), _afs.__file__
+assert _afs.__version__ == "__VERSION__", _afs.__version__
+assert hasattr(_afs_setup, "install_tts"), "outdated setup module"
+print(f"Anime Fight Studio {_afs.__version__} loaded from {os.path.dirname(_afs.__file__)} (TTS optional)")
 demo, runner = app.launch(root="/content", repo_dir=REPO, share=True)
 '''
 
 
-def build(out=os.path.join(HERE, "AnimeFightStudio.ipynb")):
-    src = CELL.replace("__FILES__", repr(json.dumps(EMBED)))
+def build(out=os.path.join(HERE, "AnimeFightStudio_v3.ipynb")):
+    version = EMBED["afs/__init__.py"].split('__version__ = "')[1].split('"')[0]
+    src = CELL.replace("__FILES__", repr(json.dumps(EMBED))).replace("__VERSION__", version)
     nb = {
         "nbformat": 4, "nbformat_minor": 0,
         "metadata": {"accelerator": "GPU", "colab": {"provenance": [], "gpuType": "T4"},
