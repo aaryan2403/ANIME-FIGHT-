@@ -82,5 +82,51 @@ def build(out=os.path.join(HERE, "AnimeFightStudio_v5.ipynb")):
     return out
 
 
+TEST_INTRO = """# 🎬 Wan 2.2 — one genuine 3-second anime fight clip (Colab T4)
+
+**Purpose:** check what the real Wan 2.2 diffusion model produces on a free T4 before attempting a 15-second film.
+No storyboard, sprites, keyframes, zooms, upscaling or editing: the clip is the raw model output.
+
+**Steps:** `Runtime → Change runtime type → T4 GPU → Save` → **Runtime → Run all** → approve Google Drive access.
+
+It installs ComfyUI and Wan 2.2 TI2V-5B (reusing models already on your Drive), checks them, then generates
+**2 takes** of the same 3-second shot with different seeds: two ORIGINAL fighters (Kaede and Ryo) trade a punch,
+a deflection and a palm-strike counter. Each take is played below the cell and saved to
+`My Drive/AnimeFightStudio/outputs/wan_3s_test/`.
+
+Expected time: setup 10–20 min (less when models are already on Drive), then very roughly 5–15 min per take.
+Not yet measured on a real T4."""
+
+TEST_CELL = CELL.split("from afs import app")[0] + '''from afs import quicktest
+import afs as _afs
+assert _afs.__file__.startswith(REPO), _afs.__file__
+assert _afs.__version__ == "__VERSION__", _afs.__version__
+print(f"Anime Fight Studio {_afs.__version__}: Wan 2.2 3-second test")
+clips = quicktest.run(root="/content", repo_dir=REPO, takes=TAKES)
+quicktest.show(clips)
+'''
+TEST_CELL = TEST_CELL.replace("#@title ▶ Set up and open Anime Fight Studio", "#@title ▶ Generate a 3-second Wan 2.2 test clip").replace(
+    'USE_GOOGLE_DRIVE = True  #@param {type:"boolean"}\n',
+    'USE_GOOGLE_DRIVE = True  #@param {type:"boolean"}\nTAKES = 2  #@param {type:"integer"}\n')
+
+
+def build_test(out=os.path.join(HERE, "Wan_3s_Test.ipynb")):
+    version = EMBED["afs/__init__.py"].split('__version__ = "')[1].split('"')[0]
+    src = TEST_CELL.replace("__FILES__", repr(json.dumps(EMBED))).replace("__VERSION__", version)
+    nb = {
+        "nbformat": 4, "nbformat_minor": 0,
+        "metadata": {"accelerator": "GPU", "colab": {"provenance": [], "gpuType": "T4"},
+                     "kernelspec": {"name": "python3", "display_name": "Python 3"}, "language_info": {"name": "python"}},
+        "cells": [
+            {"cell_type": "markdown", "metadata": {}, "source": TEST_INTRO.splitlines(True)},
+            {"cell_type": "code", "metadata": {"cellView": "form"}, "execution_count": None, "outputs": [],
+             "source": src.splitlines(True)},
+        ],
+    }
+    json.dump(nb, open(out, "w"), indent=1)
+    return out
+
+
 if __name__ == "__main__":
     print("wrote", build(), f"({len(EMBED)} embedded files)")
+    print("wrote", build_test())

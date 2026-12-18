@@ -30,7 +30,9 @@ ERROR_ONCE = os.environ.get("MOCK_ERROR_ONCE") == "1"
 
 def injected_error(g):
     n8 = g.get("8", {})
-    if n8.get("class_type") != "AFSWanStartEndLatent" or "start_image" not in n8.get("inputs", {}):
+    if n8.get("class_type") != "AFSWanStartEndLatent":
+        return None
+    if "start_image" not in n8.get("inputs", {}) and os.environ.get("MOCK_FAULTS_T2V") != "1":
         return None
     w, h, L = n8["inputs"]["width"], n8["inputs"]["height"], n8["inputs"]["length"]
     if ERROR_ONCE and not counter.get("error_done"):

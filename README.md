@@ -6,6 +6,14 @@ ComfyUI + Wan 2.2 TI2V-5B (GGUF) for animation, Remotion for editing.
 **Your inputs:** character reference images · a description of the fight/story · duration (15/30/45/60 s) ·
 optional start and end images. Then press **Generate Video**.
 
+## First: a 3-second Wan 2.2 test
+
+Before a full film, run **[Wan_3s_Test.ipynb](https://colab.research.google.com/github/aaryan2403/ANIME-FIGHT-/blob/main/Wan_3s_Test.ipynb)**
+(T4 GPU → Run all). It generates two takes of one 3-second shot directly with Wan 2.2 TI2V-5B (text-to-video,
+832×480, 73 frames, 30 steps): two original fighters trading a punch, a deflection and a palm-strike counter. No
+storyboard, sprites, zooms, upscaling or editing, so what you see is raw model output. Clips go to
+`My Drive/AnimeFightStudio/outputs/wan_3s_test/`.
+
 ## Run it
 
 1. Open `AnimeFightStudio_v5.ipynb` in Google Colab:
