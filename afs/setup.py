@@ -241,6 +241,13 @@ def _git_pinned(url, dest, commit, log):
     sh(f"git -C {dest} fetch -q origin {commit} && git -C {dest} checkout -q {commit}", log)
 
 
+# sentencepiece 0.2.3 ships protobuf gencode 7.36.1 and refuses to load under an older protobuf runtime (Colab has 6.x,
+# which its own Google packages need). 0.2.2 has wheels for CPython 3.9-3.14 and no gencode/runtime check, so it works
+# with protobuf 3.20-7.x. Transformers accepts sentencepiece>=0.1.91 and does not constrain protobuf.
+PINS = {"sentencepiece": "sentencepiece==0.2.2", "protobuf": "protobuf>=3.20"}
+INSTALL_VERSION = "v4"  # bump to force a re-install in a runtime that an older notebook already set up
+
+
 def core_requirements(comfy: str, gguf_dir: str) -> list[str]:
     """Everything the pipeline needs, minus PyTorch (Colab's CUDA build is kept) and minus optional TTS."""
     skip = {"torch", "torchvision", "torchaudio"}
@@ -250,7 +257,7 @@ def core_requirements(comfy: str, gguf_dir: str) -> list[str]:
             line = line.split("#")[0].strip()
             name = line.replace(">", "=").replace("<", "=").replace("~", "=").replace("[", "=").split("=")[0].strip()
             if line and name not in skip:
-                reqs.append(line)
+                reqs.append(PINS.get(name.lower(), line))
     reqs += ["huggingface_hub", "rembg[gpu]", "onnxruntime-gpu", "gradio>=5", "soundfile", "packaging"]
     # TTS is never mandatory: whatever the sources say, keep it out of the required install
     return [r for r in reqs if not any(t in r.lower() for t in ("kokoro", "misaki", "en_core_web", "espeak"))]
@@ -258,7 +265,7 @@ def core_requirements(comfy: str, gguf_dir: str) -> list[str]:
 
 def install(root: str, repo_dir: str, log=print):
     comfy = os.path.join(root, "ComfyUI")
-    marker = os.path.join(root, ".afs_installed_" + COMFY_COMMIT[:8])
+    marker = os.path.join(root, f".afs_installed_{INSTALL_VERSION}_" + COMFY_COMMIT[:8])
     if os.path.exists(marker):
         log("✔ dependencies already installed in this runtime")
         return comfy
@@ -353,6 +360,68 @@ def _install_node(log):
     os.environ["PATH"] = "/opt/node/bin:" + os.environ["PATH"]
 
 
+# ------------------------------------------------------------------ dependency compatibility check
+_DEP_CHECK = r"""
+import importlib, json, sys, types
+comfy_dir, gguf_dir, clip_path = sys.argv[1:4]
+out = {}
+import google.protobuf, sentencepiece, transformers, gguf, torch
+out["versions"] = {"python": sys.version.split()[0], "protobuf": google.protobuf.__version__,
+                   "sentencepiece": sentencepiece.__version__, "transformers": transformers.__version__,
+                   "gguf": getattr(gguf, "__version__", "?"), "torch": torch.__version__}
+from sentencepiece import sentencepiece_model_pb2  # raises VersionError when gencode > protobuf runtime
+sys.path.insert(0, comfy_dir)
+from comfy.cli_args import args as comfy_args
+comfy_args.cpu = not torch.cuda.is_available()  # the check itself needs no GPU
+pkg = types.ModuleType("afs_gguf"); pkg.__path__ = [gguf_dir]; sys.modules["afs_gguf"] = pkg
+loader = importlib.import_module("afs_gguf.loader")
+reader = gguf.GGUFReader(clip_path)
+shape = tuple(int(x) for x in reversed(reader.get_tensor([t.name for t in reader.tensors].index("token_embd.weight")).shape))
+del reader
+proto = loader.gguf_tokenizer_loader(clip_path, shape)  # the exact code CLIPLoaderGGUF runs for UMT5
+from comfy.text_encoders.spiece_tokenizer import SPieceTokenizer
+tok = SPieceTokenizer(proto, add_eos=True)
+ids = tok("full-body anime fighter, side view, dynamic kick")["input_ids"]
+assert len(ids) > 5 and all(isinstance(i, int) for i in ids), ids
+out["tokenizer"] = {"vocab": tok.tokenizer.get_piece_size(), "sample_ids": ids[:8]}
+print("AFS_DEPCHECK " + json.dumps(out))
+"""
+
+
+def _dep_check_once(comfy_dir: str, clip_path: str) -> tuple[bool, str]:
+    gguf_dir = os.path.join(comfy_dir, "custom_nodes", "ComfyUI-GGUF")
+    r = subprocess.run([sys.executable, "-c", _DEP_CHECK, comfy_dir, gguf_dir, clip_path], capture_output=True,
+                       text=True, timeout=900)  # a fresh interpreter: sees exactly what ComfyUI will see
+    line = next((x for x in r.stdout.splitlines() if x.startswith("AFS_DEPCHECK ")), None)
+    if r.returncode == 0 and line:
+        return True, line[len("AFS_DEPCHECK "):]
+    return False, (r.stdout + r.stderr)[-2500:]
+
+
+def check_dependencies(comfy_dir: str, clip_path: str, log=print) -> dict:
+    """Before any GPU work: protobuf/sentencepiece/transformers/gguf must load the real UMT5 GGUF tokenizer the way
+    CLIPLoaderGGUF does. Repairs the known incompatibilities automatically, then re-checks."""
+    ok, info = _dep_check_once(comfy_dir, clip_path)
+    if not ok:
+        log("⚠ dependency check failed; repairing protobuf/sentencepiece:\n" + info[-800:])
+        sh(f"{sys.executable} -m pip install -q --force-reinstall --no-deps '{PINS['sentencepiece']}'", log)
+        ok, info = _dep_check_once(comfy_dir, clip_path)
+        import re
+        m = re.search(r"gencode (\d+)\.(\d+)\.(\d+)", info) if not ok else None
+        if m:  # last resort, only for the same protobuf mismatch: raise protobuf to the gencode version it asks for
+            sh(f"{sys.executable} -m pip install -q 'protobuf>={m.group(1)}.{m.group(2)}.{m.group(3)}'", log)
+            ok, info = _dep_check_once(comfy_dir, clip_path)
+    if not ok:
+        raise RuntimeError("Dependency check failed after automatic repair (text-encoder tokenizer cannot load):\n"
+                           + info[-1500:])
+    data = json.loads(info)
+    v = data["versions"]
+    log(f"✔ dependency check: Python {v['python']}, torch {v['torch']}, transformers {v['transformers']}, "
+        f"protobuf {v['protobuf']}, sentencepiece {v['sentencepiece']}, gguf {v['gguf']}; UMT5 tokenizer from GGUF "
+        f"loads ({data['tokenizer']['vocab']} pieces)")
+    return data
+
+
 # ------------------------------------------------------------------ ComfyUI process
 _PROC = {}
 
@@ -360,7 +429,12 @@ _PROC = {}
 def start_comfy(env: Env, extra_args: str = "", log=print) -> ComfyClient:
     client = ComfyClient(env.comfy_url, env.comfy_dir)
     if client.alive():
-        return client
+        if "p" in _PROC:
+            return client
+        # started by an earlier run of the notebook (possibly before a dependency repair): replace it
+        port = env.comfy_url.rsplit(":", 1)[1]
+        subprocess.run(f"pkill -f 'main.py --listen 127.0.0.1 --port {port}'", shell=True)
+        time.sleep(3)
     port = env.comfy_url.rsplit(":", 1)[1]
     args = f"--listen 127.0.0.1 --port {port} --preview-method none --fp32-vae {extra_args}".strip()
     logf = open(os.path.join(env.root, "comfyui.log"), "a")
@@ -431,6 +505,7 @@ def build_env(root: str = "/content", repo_dir: str | None = None, log=print, sk
     env.weights = {"esrgan": paths["esrgan"], "rife": paths["rife"],
                    "rife_arch": os.path.join(root, "ComfyUI-Frame-Interpolation", "vfi_models", "rife", "rife_arch.py")}
     prefetch_hf(cache, log)
+    check_dependencies(comfy, os.path.join(comfy, "models", "text_encoders", env.models.clip), log)
     return env
 
 

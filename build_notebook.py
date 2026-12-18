@@ -1,4 +1,4 @@
-"""Builds AnimeFightStudio_v3.ipynb: one cell that sets everything up and shows the one-button UI.
+"""Builds AnimeFightStudio_v4.ipynb: one cell that sets everything up and shows the one-button UI.
 All project files are embedded, so the notebook works without access to the GitHub repository."""
 import json
 import os
@@ -60,7 +60,7 @@ demo, runner = app.launch(root="/content", repo_dir=REPO, share=True)
 '''
 
 
-def build(out=os.path.join(HERE, "AnimeFightStudio_v3.ipynb")):
+def build(out=os.path.join(HERE, "AnimeFightStudio_v4.ipynb")):
     version = EMBED["afs/__init__.py"].split('__version__ = "')[1].split('"')[0]
     src = CELL.replace("__FILES__", repr(json.dumps(EMBED))).replace("__VERSION__", version)
     nb = {

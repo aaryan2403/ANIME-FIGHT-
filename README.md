@@ -8,8 +8,8 @@ optional start and end images. Then press **Generate Video**.
 
 ## Run it
 
-1. Open `AnimeFightStudio_v3.ipynb` in Google Colab:
-   https://colab.research.google.com/github/aaryan2403/ANIME-FIGHT-/blob/main/AnimeFightStudio_v3.ipynb
+1. Open `AnimeFightStudio_v4.ipynb` in Google Colab:
+   https://colab.research.google.com/github/aaryan2403/ANIME-FIGHT-/blob/main/AnimeFightStudio_v4.ipynb
 2. `Runtime → Change runtime type → T4 GPU → Save`.
 3. `Runtime → Run all`, approve Google Drive access.
 4. In the interface that appears: upload references, write the description (spoken lines go in `"quotes"`), pick a
@@ -26,6 +26,7 @@ segments, keyframes, captions and the storyboard are reused from Drive; work res
 |---|---|
 | GPU detection, installs, downloads | `afs/setup.py`: pinned ComfyUI / ComfyUI-GGUF / Frame-Interpolation commits; models verified by size **and content** (GGUF header/architecture, Wan 2.2 VAE tensor layout) with fallback sources |
 | Persistent cache + recovery | models, projects, progress (`state.json`) and outputs on Google Drive; models copied to local disk for speed; project id = hash of inputs |
+| Dependency check (before GPU) | in a fresh interpreter: protobuf, sentencepiece (pinned 0.2.2: works with Colab's protobuf 6.x), transformers, gguf, and the exact UMT5 tokenizer rebuild that `CLIPLoaderGGUF` performs, on the real downloaded encoder; repaired automatically if incompatible |
 | CLIP / VAE configuration | GGUF UMT5 text encoder (half the RAM of the fp8 file), the 48-channel Wan 2.2 VAE enforced by verification, tiled VAE decode, fp32 VAE (no fp16 black frames), automatic preflight with low-VRAM / CPU-offload fallbacks |
 | Storyboard + choreography | local Qwen2.5-1.5B-Instruct writes a JSON shot list (camera, move, action, fx, sfx, transition); validated, and full-body framing enforced; deterministic choreographer fallback |
 | Character consistency | Florence-2 captions (names/franchise guesses stripped) are put in every prompt; keyframes are composited from your reference cut-outs (rembg isnet-anime) onto generated backgrounds, then harmonised with Wan img2img; continuous shots chain from the previous last frame; CLIP identity check rejects drift |
@@ -73,5 +74,5 @@ afs/            pipeline package (setup, comfy, storyboard, characters, qc, enha
 comfy_nodes/    AFSWanStartEndLatent ComfyUI node
 remotion/       AnimeCut composition (transitions, effects, audio)
 tests/          smoke test against real ComfyUI, mock ComfyUI, end-to-end pipeline test
-build_notebook.py → AnimeFightStudio_v3.ipynb
+build_notebook.py → AnimeFightStudio_v4.ipynb
 ```

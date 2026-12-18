@@ -1,2 +1,2 @@
 """Anime Fight Studio: Wan 2.2 + ComfyUI + Remotion pipeline for free Colab GPUs."""
-__version__ = "3.0.0"
+__version__ = "4.0.0"
